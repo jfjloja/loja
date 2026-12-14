@@ -45,6 +45,8 @@ const state = {
         currentImageIndex: 0
     },
     cart: JSON.parse(localStorage.getItem('cart') || '[]'),
+    cartNotices: [],
+    searching: false,
     sizeModal: {
         activeProduct: null
     },
@@ -224,6 +226,10 @@ async function initData() {
     state.allProducts = data;
     state.filtered = data;
 
+    // Bring a cart saved on an earlier visit in line with the current catalog.
+    // Only against real data: a failed load must never empty the cart.
+    if (!useMock) applyCartChanges(reconcileCart(data));
+
     renderGrid();
     setupVideoSection();
     setLoading(false);
@@ -248,7 +254,26 @@ function setupFilters() {
             const matchSize = size === 'all' || (p.sizes && p.sizes.includes(size));
             return matchName && matchCat && matchSize;
         });
+
+        // While a search is active, the showcase sections above the grid are
+        // hidden (body.searching) so the results sit right under the search bar.
+        // Jump to them when a search starts: the customer may be scrolled down
+        // to Novidades or Vídeos, where the grid isn't visible.
+        const wasSearching = state.searching;
+        state.searching = term.trim().length > 0;
         renderGrid();
+        if (state.searching && !wasSearching) window.scrollTo({ top: 0 });
+    }
+
+    // Enter or the magnifying glass: search now and show the results
+    // (on mobile, blurring the input closes the keyboard that covers them)
+    function submitSearch() {
+        clearTimeout(searchTimer);
+        filter();
+        if (state.searching) {
+            window.scrollTo({ top: 0 });
+            if (inputs.search) inputs.search.blur();
+        }
     }
 
     // Debounce typing so the full grid isn't rebuilt on every keystroke
@@ -258,7 +283,12 @@ function setupFilters() {
         searchTimer = setTimeout(filter, 200);
     }
 
-    if (inputs.search) inputs.search.addEventListener('input', debouncedFilter);
+    if (inputs.search) {
+        inputs.search.addEventListener('input', debouncedFilter);
+        inputs.search.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitSearch(); });
+    }
+    const searchBtn = document.getElementById('search-btn');
+    if (searchBtn) searchBtn.addEventListener('click', submitSearch);
     if (inputs.cat) inputs.cat.addEventListener('change', filter);
     if (inputs.size) inputs.size.addEventListener('change', filter);
 }
@@ -297,9 +327,13 @@ function renderGrid() {
     // 3. Render Filtered Main Grid & Sale Grid
     const list = state.filtered;
 
-    // Split into Main and Sale
-    const mainItems = list.filter(p => !p.is_on_sale);
-    const saleItems = list.filter(p => p.is_on_sale);
+    // Split into Main and Sale. While searching, every match goes in the main
+    // grid (sale cards keep their sale badge): the Promoção section is hidden
+    // then, and sale matches would otherwise not show at all.
+    const searching = !!state.searching;
+    document.body.classList.toggle('searching', searching);
+    const mainItems = searching ? list : list.filter(p => !p.is_on_sale);
+    const saleItems = searching ? [] : list.filter(p => p.is_on_sale);
 
     // Update Total Count
     if (count) count.innerText = `${list.length} itens encontrados`;
@@ -911,6 +945,8 @@ function closeCartDrawer() {
     document.getElementById('cart-drawer').classList.remove('open');
     document.getElementById('cart-overlay').classList.remove('open');
     document.body.style.overflow = '';
+    // Cart-update notices are shown once; drop them when the drawer closes
+    state.cartNotices = [];
 }
 
 // Setup Size Selection Modal
@@ -1028,6 +1064,58 @@ function saveCart() {
     localStorage.setItem('cart', JSON.stringify(state.cart));
 }
 
+function toSizeList(sizes) {
+    if (Array.isArray(sizes)) return sizes;
+    if (typeof sizes === 'string') {
+        try {
+            const parsed = JSON.parse(sizes);
+            if (Array.isArray(parsed)) return parsed;
+        } catch (e) { /* Postgres format {P,M,G} */ }
+        return sizes.replace(/^\{|\}$/g, '').split(',').map(s => s.replace(/"/g, '').trim()).filter(Boolean);
+    }
+    return [];
+}
+
+// The cart lives in localStorage, so it outlives catalog edits: a customer can
+// add a size, the admin removes that size or changes the price, and the old
+// line would still be ordered. Align the cart with `products` (the catalog as
+// it is now): drop items whose product is gone, out of stock or no longer
+// offered in that size, and refresh names and prices. Returns one message per
+// change, for the customer.
+function reconcileCart(products) {
+    const byId = new Map(products.map(p => [String(p.id), p]));
+    const notices = [];
+
+    state.cart = state.cart.filter(item => {
+        const p = byId.get(String(item.product_id));
+        if (!p || p.is_out_of_stock) {
+            notices.push(`${item.product_name} (${item.size}) não está mais disponível e foi removido do carrinho.`);
+            return false;
+        }
+        if (!toSizeList(p.sizes).includes(item.size)) {
+            notices.push(`${p.name}: o tamanho ${item.size} não está mais disponível e foi removido do carrinho.`);
+            return false;
+        }
+        const price = Number(p.price);
+        if (Number(item.price) !== price) {
+            notices.push(`${p.name} (${item.size}): preço atualizado para ${formatPrice(price)}.`);
+            item.price = price;
+        }
+        item.product_name = p.name;
+        return true;
+    });
+
+    return notices;
+}
+
+function applyCartChanges(notices) {
+    if (!notices.length) return;
+    state.cartNotices = notices;
+    saveCart();
+    updateCartUI();
+    renderCartItems();
+}
+
 function updateCartQuantity(index, change) {
     if (state.cart[index]) {
         state.cart[index].quantity += change;
@@ -1068,15 +1156,22 @@ function renderCartItems() {
 
     if (!container) return;
 
+    const notice = state.cartNotices.length ? `
+        <div class="cart-notice">
+            <i class="fa-solid fa-circle-info"></i>
+            <div>${state.cartNotices.map(n => `<p>${escapeHtml(n)}</p>`).join('')}</div>
+        </div>
+    ` : '';
+
     if (state.cart.length === 0) {
-        container.innerHTML = `
+        container.innerHTML = notice + `
             <div class="cart-empty">
                 <i class="fa-solid fa-shopping-cart"></i>
                 <p>Seu carrinho está vazio</p>
             </div>
         `;
     } else {
-        container.innerHTML = state.cart.map((item, index) => `
+        container.innerHTML = notice + state.cart.map((item, index) => `
             <div class="cart-item">
                 <img src="${escapeHtml(optimizeImg(item.image, 200)) || 'https://via.placeholder.com/60'}" class="cart-item-image" alt="${escapeHtml(item.product_name)}">
                 <div class="cart-item-info">
@@ -1234,27 +1329,42 @@ async function submitOrder(e) {
     submitBtn.disabled = true;
     submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Enviando...';
 
-    // Gather form data
-    const orderData = {
-        nome_completo: document.getElementById('order-name').value.trim(),
-        telefone: document.getElementById('order-phone').value.trim(),
-        cidade_estado: document.getElementById('order-city').value.trim(),
-        excursao_transportadora: document.getElementById('order-transport').value.trim(),
-        cores_nao_desejadas: document.getElementById('order-colors').value.trim(),
-        observacoes: document.getElementById('order-observations').value.trim(),
-        forma_pagamento: document.getElementById('order-payment').value,
-        items: state.cart,
-        total_items: totalItems,
-        total_price: state.cart.reduce((sum, item) => sum + (item.price * item.quantity), 0),
-        created_at: new Date().toISOString()
-    };
-
     try {
-        // 1. Save to Supabase
-        if (sbClient) {
-            const { error } = await sbClient.from('orders').insert([orderData]);
-            if (error) console.error('Supabase Error:', error);
+        if (!sbClient) throw new Error('Supabase client unavailable');
+
+        // Re-check the cart against the catalog as it is right now: the page
+        // may have been open since before the admin's latest edits.
+        const { data: current, error: checkError } = await sbClient
+            .from('store_items')
+            .select('id, name, price, sizes, is_out_of_stock');
+        if (checkError) throw checkError;
+
+        const changes = reconcileCart(current || []);
+        if (changes.length) {
+            applyCartChanges(changes);
+            showOrderError('Seu carrinho foi atualizado: ' + changes.join(' ') + ' Revise o carrinho e envie o pedido novamente.');
+            return;
         }
+
+        // Gather form data
+        const orderData = {
+            nome_completo: document.getElementById('order-name').value.trim(),
+            telefone: document.getElementById('order-phone').value.trim(),
+            cidade_estado: document.getElementById('order-city').value.trim(),
+            excursao_transportadora: document.getElementById('order-transport').value.trim(),
+            cores_nao_desejadas: document.getElementById('order-colors').value.trim(),
+            observacoes: document.getElementById('order-observations').value.trim(),
+            forma_pagamento: document.getElementById('order-payment').value,
+            items: state.cart,
+            total_items: totalItems,
+            total_price: state.cart.reduce((sum, item) => sum + (item.price * item.quantity), 0),
+            created_at: new Date().toISOString()
+        };
+
+        // Save to Supabase. A failed insert must not look like a success
+        // (that would clear the customer's cart with no order saved).
+        const { error } = await sbClient.from('orders').insert([orderData]);
+        if (error) throw error;
 
         // Order saved to Supabase - will appear in admin panel
 
@@ -1276,7 +1386,8 @@ async function submitOrder(e) {
 
     } catch (err) {
         console.error('Order Error:', err);
-        showOrderError('Erro ao enviar pedido. Tente novamente.');
+        // P0001 = a message raised by the database's order check, written for the customer
+        showOrderError(err && err.code === 'P0001' ? err.message : 'Erro ao enviar pedido. Tente novamente.');
     } finally {
         submitBtn.disabled = false;
         submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Enviar Pedido';
